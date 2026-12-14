@@ -11,6 +11,8 @@ Architecture (all in this file):
   1. Synthetic asset renderer      -> 6 industrial assets, 10 inspections each, progressive
                                       cracks / corrosion / staining + pixel ground truth,
                                       injected camera motion & lighting jitter.
+                                      NOTE: every OpenCV drawing call runs on 8-bit canvases
+                                      (cv2.putText requires CV_8U on all OpenCV builds).
   2. Vision pipeline               -> phase-correlation + ECC registration, photometric
                                       normalization, change segmentation, black-hat crack
                                       detection, HSV corrosion segmentation, surface change.
@@ -32,7 +34,6 @@ Visual observations are explicitly NOT engineering diagnoses.
 from __future__ import annotations
 
 import base64
-import io
 import json
 import math
 import platform
@@ -52,7 +53,7 @@ except Exception:
     HAS_PLOTLY = False
 
 cv2.ocl.setUseOpenCL(False)
-cv2.setNumThreads(min(4, 8))
+cv2.setNumThreads(4)
 
 # ----------------------------------------------------------------------------------
 # Constants & palette
@@ -66,9 +67,9 @@ DAYS_PER_TICK = 3
 BASE_TICK_S = 1.4
 
 COL = {
-    "crack":     (255, 45, 120),   # hot magenta
-    "corrosion": (255, 159, 28),   # rust amber
-    "surface":   (56, 189, 248),   # signal cyan
+    "crack":     (255, 45, 120),
+    "corrosion": (255, 159, 28),
+    "surface":   (56, 189, 248),
     "ok":        (52, 211, 153),
     "warn":      (251, 191, 36),
     "danger":    (255, 77, 109),
@@ -123,6 +124,11 @@ def sim_date(day: float) -> str:
     return (SIM_EPOCH + timedelta(days=int(day))).strftime("%d %b %Y")
 
 
+def u8(arr: np.ndarray) -> np.ndarray:
+    """Guarantee an 8-bit canvas before any OpenCV drawing call."""
+    return np.clip(arr, 0, 255).astype(np.uint8)
+
+
 # ----------------------------------------------------------------------------------
 # Page config + visual language
 # ----------------------------------------------------------------------------------
@@ -133,64 +139,65 @@ CSS = """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
 :root{
-  --bg:#000000; --bg2:#070707; --surface:#0d0d0d; --line:rgba(255,255,255,.14);
-  --accent:#22d3ee; --accent2:#6366f1; --teal:#22d3ee; --magenta:#ff2d78;
-  --lime:#a3e635; --red:#ff4d6d; --green:#34d399; --text:#ededed; --muted:#9a9a9a;
+  --bg:#0a0f1a; --bg2:#0d1424; --surface:#131c30; --line:rgba(126,146,178,.20);
+  --amber:#ff9f1c; --amber2:#ff6a3d; --cyan:#22d3ee; --magenta:#ff2d78;
+  --lime:#a3e635; --red:#ff4d6d; --green:#34d399; --text:#dbe6f5; --muted:#8fa2bd;
 }
 html,body,.stApp{font-family:'Space Grotesk','Segoe UI',system-ui,sans-serif;color:var(--text);}
 .stApp{
   background:
-    radial-gradient(1100px 750px at 88% -12%, rgba(34,211,238,.06), transparent 60%),
-    radial-gradient(950px 700px at -8% 112%, rgba(99,102,241,.05), transparent 55%),
-    #000000;
+    radial-gradient(1100px 750px at 88% -12%, rgba(34,211,238,.10), transparent 60%),
+    radial-gradient(950px 700px at -8% 112%, rgba(255,159,28,.09), transparent 55%),
+    radial-gradient(700px 500px at 55% 118%, rgba(255,45,120,.05), transparent 60%),
+    linear-gradient(180deg,#0a0f1a 0%,#0c1322 55%,#0a0f1a 100%);
 }
 .stApp::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
-  background-image:linear-gradient(rgba(255,255,255,.03) 1px,transparent 1px),
-                   linear-gradient(90deg,rgba(255,255,255,.03) 1px,transparent 1px);
+  background-image:linear-gradient(rgba(148,163,184,.045) 1px,transparent 1px),
+                   linear-gradient(90deg,rgba(148,163,184,.045) 1px,transparent 1px);
   background-size:44px 44px;}
 header[data-testid="stHeader"]{background:transparent;}
 #MainMenu,footer{visibility:hidden;}
-*{scrollbar-width:thin;scrollbar-color:#22d3ee #000000;}
+*{scrollbar-width:thin;scrollbar-color:#ff9f1c #0a0f1a;}
 ::-webkit-scrollbar{width:10px;height:10px;}
-::-webkit-scrollbar-track{background:#000000;border-left:1px solid rgba(255,255,255,.08);}
-::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#22d3ee,#6366f1);border-radius:8px;border:2px solid #000000;}
-::-webkit-scrollbar-thumb:hover{background:linear-gradient(180deg,#67e8f9,#818cf8);}
-section[data-testid="stSidebar"]{background:linear-gradient(180deg,#0a0a0a 0%,#000000 100%);
-  border-right:1px solid rgba(34,211,238,.22);}
+::-webkit-scrollbar-track{background:#0a0f1a;border-left:1px solid rgba(126,146,178,.12);}
+::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#ff9f1c,#b45309);border-radius:8px;border:2px solid #0a0f1a;}
+::-webkit-scrollbar-thumb:hover{background:linear-gradient(180deg,#ffc35c,#ff6a3d);}
+section[data-testid="stSidebar"]{background:linear-gradient(180deg,#0d1526 0%,#0a101d 100%);
+  border-right:1px solid rgba(255,159,28,.20);}
 section[data-testid="stSidebar"] *{color:var(--text);}
 div[data-testid="stVerticalBlockBorderWrapper"]{
-  background:linear-gradient(165deg,rgba(18,18,18,.95),rgba(8,8,8,.97));
-  border:1px solid var(--line);border-radius:16px;box-shadow:0 12px 32px rgba(0,0,0,.7);}
-div[data-testid="stImage"] img{border-radius:12px;border:1px solid rgba(255,255,255,.18);}
-div[data-testid="stMetricValue"]{font-weight:700;color:#ffffff;font-family:'Space Grotesk',sans-serif;}
+  background:linear-gradient(165deg,rgba(21,31,54,.88),rgba(13,20,36,.94));
+  border:1px solid var(--line);border-radius:16px;box-shadow:0 12px 32px rgba(0,0,0,.38);}
+div[data-testid="stImage"] img{border-radius:12px;border:1px solid rgba(126,146,178,.25);}
+div[data-testid="stMetricValue"]{font-weight:700;color:#f3f7fd;font-family:'Space Grotesk',sans-serif;}
 div[data-testid="stMetricLabel"]{text-transform:uppercase;letter-spacing:.12em;font-size:.68rem;color:var(--muted);}
 div[data-testid="stMetricDelta"]{font-family:'IBM Plex Mono',monospace;}
-.stButton>button,.stDownloadButton>button{border-radius:10px;border:1px solid rgba(255,255,255,.22);
-  background:linear-gradient(180deg,#171717,#0a0a0a);color:var(--text);font-weight:600;
+.stButton>button,.stDownloadButton>button{border-radius:10px;border:1px solid rgba(126,146,178,.30);
+  background:linear-gradient(180deg,#182238,#111a2c);color:var(--text);font-weight:600;
   transition:all .18s ease;}
-.stButton>button:hover,.stDownloadButton>button:hover{border-color:var(--accent);color:#67e8f9;
-  transform:translateY(-1px);box-shadow:0 8px 20px rgba(34,211,238,.18);}
-.stButton>button[kind="primary"]{background:linear-gradient(135deg,#22d3ee,#6366f1);
-  color:#02060d;border:none;font-weight:700;}
-.stButton>button[kind="primary"]:hover{color:#02060d;filter:brightness(1.1);box-shadow:0 10px 26px rgba(34,211,238,.35);}
+.stButton>button:hover,.stDownloadButton>button:hover{border-color:var(--amber);color:#ffd28a;
+  transform:translateY(-1px);box-shadow:0 8px 20px rgba(255,159,28,.16);}
+.stButton>button[kind="primary"]{background:linear-gradient(135deg,#ff9f1c,#ff6a3d);
+  color:#221204;border:none;font-weight:700;}
+.stButton>button[kind="primary"]:hover{color:#221204;filter:brightness(1.08);box-shadow:0 10px 26px rgba(255,120,40,.35);}
 div[data-testid="stRadio"] div[role="radiogroup"]{gap:8px;flex-wrap:wrap;}
-div[data-testid="stRadio"] div[role="radiogroup"]>label{background:rgba(16,16,16,.95);
+div[data-testid="stRadio"] div[role="radiogroup"]>label{background:rgba(19,28,48,.85);
   border:1px solid var(--line);padding:7px 15px;border-radius:999px;margin:0;cursor:pointer;
   transition:all .18s ease;}
-div[data-testid="stRadio"] div[role="radiogroup"]>label:hover{border-color:var(--teal);}
+div[data-testid="stRadio"] div[role="radiogroup"]>label:hover{border-color:var(--cyan);}
 div[data-testid="stRadio"] div[role="radiogroup"]>label:has(input:checked){
-  background:linear-gradient(135deg,#22d3ee,#6366f1);border-color:transparent;
-  box-shadow:0 6px 18px rgba(34,211,238,.28);}
-div[data-testid="stRadio"] div[role="radiogroup"]>label:has(input:checked) p{color:#02060d;font-weight:700;}
+  background:linear-gradient(135deg,#ff9f1c,#ff6a3d);border-color:transparent;
+  box-shadow:0 6px 18px rgba(255,140,40,.30);}
+div[data-testid="stRadio"] div[role="radiogroup"]>label:has(input:checked) p{color:#221204;font-weight:700;}
 div[data-testid="stRadio"] div[role="radiogroup"]>label>div:first-of-type{display:none;}
-div[data-baseweb="slider"] div[role="progressbar"]{background:linear-gradient(90deg,#22d3ee,#6366f1)!important;}
-div[data-baseweb="slider"] div[role="slider"]{background:#22d3ee!important;border-color:#22d3ee!important;
-  box-shadow:0 0 0 5px rgba(34,211,238,.18)!important;}
-label[data-baseweb="checkbox"] div[data-checked="true"]{background:rgba(34,211,238,.40)!important;}
+div[data-baseweb="slider"] div[role="progressbar"]{background:linear-gradient(90deg,#ff9f1c,#ff6a3d)!important;}
+div[data-baseweb="slider"] div[role="slider"]{background:#ff9f1c!important;border-color:#ff9f1c!important;
+  box-shadow:0 0 0 5px rgba(255,159,28,.18)!important;}
+label[data-baseweb="checkbox"] div[data-checked="true"]{background:rgba(255,159,28,.35)!important;}
 .eyebrow{font-family:'IBM Plex Mono',monospace;font-size:.68rem;letter-spacing:.22em;
-  text-transform:uppercase;color:var(--teal);margin-bottom:2px;}
-.brandname{font-size:1.55rem;font-weight:700;letter-spacing:.02em;color:#ffffff;line-height:1.1;}
-.brandname em{font-style:normal;color:var(--accent);}
+  text-transform:uppercase;color:var(--cyan);margin-bottom:2px;}
+.brandname{font-size:1.55rem;font-weight:700;letter-spacing:.02em;color:#f3f7fd;line-height:1.1;}
+.brandname em{font-style:normal;color:var(--amber);}
 .tagline{color:var(--muted);font-size:.82rem;}
 .chip{display:inline-flex;align-items:center;gap:6px;padding:3px 11px;border-radius:999px;
   font-family:'IBM Plex Mono',monospace;font-size:.70rem;font-weight:600;letter-spacing:.04em;
@@ -201,17 +208,17 @@ label[data-baseweb="checkbox"] div[data-checked="true"]{background:rgba(34,211,2
   50%{opacity:.55;box-shadow:0 0 0 7px rgba(52,211,153,0);}}
 .livechip{background:rgba(52,211,153,.12);color:#6ee7b7;border-color:rgba(52,211,153,.45);}
 .pausechip{background:rgba(251,191,36,.12);color:#fcd34d;border-color:rgba(251,191,36,.45);}
-.story-card{background:linear-gradient(120deg,rgba(34,211,238,.10),rgba(99,102,241,.07) 55%,rgba(255,45,120,.05));
-  border:1px solid rgba(34,211,238,.32);border-radius:16px;padding:16px 20px;margin-bottom:10px;}
-.story-title{font-weight:700;font-size:1.02rem;color:#a5f3fc;}
+.story-card{background:linear-gradient(120deg,rgba(255,159,28,.14),rgba(255,45,120,.07) 55%,rgba(34,211,238,.08));
+  border:1px solid rgba(255,159,28,.35);border-radius:16px;padding:16px 20px;margin-bottom:10px;}
+.story-title{font-weight:700;font-size:1.02rem;color:#ffd9a0;}
 .story-body{color:var(--text);font-size:.90rem;line-height:1.5;margin-top:4px;}
-.stage-chip{background:rgba(14,14,14,.95);border:1px solid rgba(34,211,238,.30);border-radius:12px;
+.stage-chip{background:rgba(19,28,48,.9);border:1px solid rgba(34,211,238,.30);border-radius:12px;
   padding:9px 12px;font-family:'IBM Plex Mono',monospace;font-size:.72rem;color:#a5f3fc;height:100%;}
-.stage-chip b{color:#ffffff;display:block;font-size:.80rem;margin-bottom:2px;}
+.stage-chip b{color:#f3f7fd;display:block;font-size:.80rem;margin-bottom:2px;}
 .event-row{display:flex;gap:10px;align-items:flex-start;padding:8px 10px;border-radius:10px;
-  border:1px solid rgba(255,255,255,.12);background:rgba(14,14,14,.85);margin-bottom:6px;}
+  border:1px solid rgba(126,146,178,.14);background:rgba(15,23,40,.65);margin-bottom:6px;}
 .event-row.acked{opacity:.55;}
-.event-day{font-family:'IBM Plex Mono',monospace;font-size:.70rem;color:var(--teal);
+.event-day{font-family:'IBM Plex Mono',monospace;font-size:.70rem;color:var(--cyan);
   min-width:64px;padding-top:2px;}
 .event-msg{font-size:.84rem;line-height:1.4;}
 .event-meta{font-family:'IBM Plex Mono',monospace;font-size:.68rem;color:var(--muted);}
@@ -221,14 +228,14 @@ label[data-baseweb="checkbox"] div[data-checked="true"]{background:rgba(34,211,2
 .disclaimer{border:1px solid rgba(56,189,248,.35);background:rgba(56,189,248,.07);
   border-radius:12px;padding:10px 14px;font-size:.78rem;color:#bae6fd;line-height:1.5;}
 .kpi-html{font-family:'IBM Plex Mono',monospace;}
-hr{border-color:rgba(255,255,255,.14);}
+hr{border-color:rgba(126,146,178,.18);}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
 
 
 def sev_chip(sev: str, extra: str = "") -> str:
-    c = SEV_HEX.get(sev, "#9a9a9a")
+    c = SEV_HEX.get(sev, "#8fa2bd")
     return (f'<span class="chip" style="color:{c};border-color:{c}66;background:{c}18;">'
             f'<span class="dot" style="background:{c};"></span>{sev.upper()}{extra}</span>')
 
@@ -261,7 +268,7 @@ def spark_svg(values: list[float], color: str, w: int = 230, h: int = 46) -> str
 
 
 # ----------------------------------------------------------------------------------
-# Synthetic scene rendering
+# Synthetic scene rendering — ALL cv2 drawing on uint8 canvases
 # ----------------------------------------------------------------------------------
 def _bolts(img, xs, ys):
     for x in xs:
@@ -278,6 +285,7 @@ def base_scene(kind: str, tag: str, rng) -> np.ndarray:
     noise = rng.normal(0, 1, (H, W)).astype(np.float32)
     noise = cv2.GaussianBlur(noise, (0, 0), sigmaX=20, sigmaY=1.4)
     img += noise[..., None] * 6.5
+    img = u8(img)  # <-- 8-bit canvas before any drawing
 
     for x in (W // 3, 2 * W // 3):
         cv2.line(img, (x, 0), (x, H), (52, 58, 68), 2)
@@ -312,7 +320,7 @@ def base_scene(kind: str, tag: str, rng) -> np.ndarray:
     elif kind == "tank":
         cv2.rectangle(img, (180, 20), (460, H), (92, 101, 115), -1)
         hl = np.exp(-((np.arange(W) - 265) / 55.0) ** 2)[None, :, None]
-        img += hl * 26
+        img = u8(img.astype(np.float32) + hl * 26)
         cv2.rectangle(img, (180, 20), (188, H), (58, 64, 76), -1)
         cv2.rectangle(img, (452, 20), (460, H), (54, 60, 70), -1)
         for y in (110, 200, 290, 380):
@@ -360,14 +368,12 @@ def base_scene(kind: str, tag: str, rng) -> np.ndarray:
             cv2.line(img, (x, H - 108), (x - 30, H - 26), (56, 62, 74), 8)
             cv2.line(img, (x, H - 108), (x + 30, H - 26), (56, 62, 74), 8)
 
-    # hazard stripe band (yellow kept OUTSIDE rust HSV range on purpose)
     for i in range(7):
         x0 = 22 + i * 26
         pts = np.array([[x0, H - 16], [x0 + 14, H - 40], [x0 + 26, H - 40], [x0 + 12, H - 16]], np.int32)
         cv2.fillConvexPoly(img, pts, (250, 216, 74) if i % 2 == 0 else (42, 46, 54))
     cv2.rectangle(img, (20, H - 42), (206, H - 14), (40, 44, 52), 2)
 
-    # tag plate
     cv2.rectangle(img, (W - 196, 26), (W - 22, 64), (222, 226, 232), -1)
     cv2.rectangle(img, (W - 196, 26), (W - 22, 64), (40, 44, 52), 2)
     cv2.putText(img, tag, (W - 186, 52), cv2.FONT_HERSHEY_DUPLEX, 0.72, (30, 34, 42), 1, cv2.LINE_AA)
@@ -378,8 +384,7 @@ def base_scene(kind: str, tag: str, rng) -> np.ndarray:
 
     yy, xx = np.mgrid[0:H, 0:W]
     vig = 1.0 - 0.16 * (((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2) / 2
-    img *= vig[..., None]
-    return np.clip(img, 0, 255).astype(np.uint8)
+    return u8(img.astype(np.float32) * vig[..., None])
 
 
 KIND_ANCHORS = {
@@ -434,11 +439,11 @@ def asset_fields(asset: dict, seed: int) -> dict:
     return f
 
 
-def _draw_crack(img, gt, path, frac, thick):
+def _draw_crack(img_u8, gt, path, frac, thick):
     n = max(2, int(len(path) * frac))
     pts = path[:n].astype(np.int32).reshape(-1, 1, 2)
-    cv2.polylines(img, [pts], False, (62, 57, 52), thick + 2, cv2.LINE_AA)
-    cv2.polylines(img, [pts], False, (26, 24, 22), thick, cv2.LINE_AA)
+    cv2.polylines(img_u8, [pts], False, (62, 57, 52), thick + 2, cv2.LINE_AA)
+    cv2.polylines(img_u8, [pts], False, (26, 24, 22), thick, cv2.LINE_AA)
     cv2.polylines(gt, [pts], False, 1, thick + 2)
 
 
@@ -470,24 +475,26 @@ def render_frame(asset: dict, base: np.ndarray, fields: dict, idx: int, seed: in
             gt["corrosion"] = m
     if "stain" in prof and idx >= prof["stain"]["start"]:
         f = frac(prof["stain"]["start"]) * prof["stain"]["scale"]
-        sm = np.zeros((H, W), np.float32)
+        sm = np.zeros((H, W), np.uint8)
         n_streaks = max(1, int(len(fields["stain_x"]) * f))
         for i in range(n_streaks):
             x, wdt = fields["stain_x"][i], fields["stain_w"][i]
             ln = int((60 + 90 * f) * (0.6 + 0.4 * ((i * 37) % 10) / 10))
             y0 = fields["stain_y"]
-            cv2.rectangle(sm, (x, y0), (min(x + wdt, W - 1), min(y0 + ln, H - 1)), 1.0, -1)
-        sm = cv2.GaussianBlur(sm, (0, 0), 3.0) * 0.30 * min(f * 1.4, 1)
-        img *= (1 - sm)[..., None]
-        gt["surface"][sm > 0.05] = 1
+            cv2.rectangle(sm, (x, y0), (min(x + wdt, W - 1), min(y0 + ln, H - 1)), 255, -1)
+        smf = cv2.GaussianBlur(sm.astype(np.float32), (0, 0), 3.0) / 255.0 * 0.30 * min(f * 1.4, 1)
+        img *= (1 - smf)[..., None]
+        gt["surface"][smf > 0.05] = 1
     if "fade" in prof and idx >= prof["fade"]["start"]:
         f = frac(prof["fade"]["start"]) * prof["fade"]["scale"]
         x, y, w_, h_ = fields["fade_rect"]
-        patch = np.zeros((H, W), np.float32)
-        cv2.rectangle(patch, (x, y), (x + w_, y + h_), 1.0, -1)
-        patch = cv2.GaussianBlur(patch, (0, 0), 9) * 17 * f
-        img += patch[..., None]
-        gt["surface"][patch > 4] = 1
+        patch = np.zeros((H, W), np.uint8)
+        cv2.rectangle(patch, (x, y), (x + w_, y + h_), 255, -1)
+        pf = cv2.GaussianBlur(patch.astype(np.float32), (0, 0), 9) / 255.0 * 17 * f
+        img += pf[..., None]
+        gt["surface"][pf > 4] = 1
+
+    img = u8(img)  # <-- cracks are drawn on an 8-bit canvas
     if "crack" in prof and idx >= prof["crack"]["start"]:
         f = frac(prof["crack"]["start"])
         thick = 2 if f < 0.6 else 3
@@ -497,7 +504,6 @@ def render_frame(asset: dict, base: np.ndarray, fields: dict, idx: int, seed: in
         if "crack_path2" in fields and f > 0.25:
             _draw_crack(img, gt["crack"], fields["crack_path2"], min((f - 0.25) / 0.75, 1), thick)
 
-    img = np.clip(img, 0, 255).astype(np.uint8)
     if idx == 0:
         M = np.float32([[1, 0, 0], [0, 1, 0]])
         jit = dict(tx=0.0, ty=0.0, deg=0.0, bright=1.0, gamma=1.0)
@@ -513,13 +519,13 @@ def render_frame(asset: dict, base: np.ndarray, fields: dict, idx: int, seed: in
         gt[k] = cv2.warpAffine(gt[k], M, (W, H), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT)
     lut = np.clip(((np.arange(256) / 255.0) ** gamma) * 255 * bright, 0, 255).astype(np.uint8)
     img = cv2.LUT(img, lut)
-    img = np.clip(img.astype(np.float32) + rng.normal(0, 2.1, img.shape), 0, 255).astype(np.uint8)
+    img = u8(img.astype(np.float32) + rng.normal(0, 2.1, img.shape))
     return dict(day=asset["off"] + idx * STEP_DAYS, img=img, gt=gt, M=M.astype(np.float32),
                 jit=dict(tx=tx, ty=ty, deg=deg, bright=bright, gamma=gamma))
 
 
 # ----------------------------------------------------------------------------------
-# Vision pipeline: registration, photometric normalization, detection, scoring
+# Vision pipeline
 # ----------------------------------------------------------------------------------
 def align_and_match(ref: np.ndarray, cur: np.ndarray, reg_on: bool, norm_on: bool) -> dict:
     t0 = time.perf_counter()
@@ -583,7 +589,7 @@ def align_and_match(ref: np.ndarray, cur: np.ndarray, reg_on: bool, norm_on: boo
             gain = (hi_a - lo_a) / max(hi_b - lo_b, 1e-3)
             gain = float(np.clip(gain, 0.5, 2.0))
             out[..., c] = (out[..., c] - lo_b) * gain + lo_a
-        norm = np.clip(out, 0, 255).astype(np.uint8)
+        norm = u8(out)
 
     reg["ms"] = (time.perf_counter() - t0) * 1000
     return dict(norm=norm, valid=valid, reg=reg)
@@ -698,11 +704,17 @@ def detect_changes(ref: np.ndarray, norm: np.ndarray, valid: np.ndarray, thr: fl
 
 
 # ----------------------------------------------------------------------------------
-# Cached fleet bundle (render + registration only; detection is threshold-live)
+# Cached fleet bundle
 # ----------------------------------------------------------------------------------
 def _custom_key() -> tuple:
     return tuple(sorted((a["id"], a["name"], a["kind"], a["site"], int(a["crit"]), int(a["off"]))
                         for a in st.session_state.custom))
+
+
+def _reconstruct_warp(reg: dict) -> np.ndarray:
+    th = math.radians(-reg["deg"])
+    c, s = math.cos(th), math.sin(th)
+    return np.float32([[c, -s, reg["dx"]], [s, c, reg["dy"]]])
 
 
 @st.cache_resource(max_entries=3, show_spinner=False)
@@ -727,20 +739,12 @@ def get_bundle(seed: int, reg_on: bool, norm_on: bool, ckey: tuple):
                                              method="reference", rmse=0.0, ms=0.0)))
             else:
                 al = align_and_match(frames[0]["img"], fr["img"], reg_on, norm_on)
-                al["reg"]["rmse"] = corner_rmse(
-                    np.float32([[1, 0, al["reg"]["dx"] / 1], [0, 1, al["reg"]["dy"]]])
-                    if al["reg"]["method"] == "disabled" else
-                    _reconstruct_warp(al["reg"]), fr["M"]) if reg_on else None
+                if reg_on:
+                    al["reg"]["rmse"] = corner_rmse(_reconstruct_warp(al["reg"]), fr["M"])
                 aligned.append(al)
         bundle["frames"][a["id"]] = frames
         bundle["aligned"][a["id"]] = aligned
     return bundle
-
-
-def _reconstruct_warp(reg: dict) -> np.ndarray:
-    th = math.radians(-reg["deg"])
-    c, s = math.cos(th), math.sin(th)
-    return np.float32([[c, -s, reg["dx"]], [s, c, reg["dy"]]])
 
 
 def get_detections(bundle: dict, thr: float) -> dict:
@@ -776,7 +780,8 @@ def analyze_pair(bundle: dict, aid: str, a_idx: int, b_idx: int, thr: float, det
         return memo[key]
     frames = bundle["frames"][aid]
     al = align_and_match(frames[a_idx]["img"], frames[b_idx]["img"], bundle["reg"], bundle["norm"])
-    al["reg"]["rmse"] = corner_rmse(_reconstruct_warp(al["reg"]), frames[b_idx]["M"]) if bundle["reg"] else None
+    if bundle["reg"]:
+        al["reg"]["rmse"] = corner_rmse(_reconstruct_warp(al["reg"]), frames[b_idx]["M"])
     prev = dets[aid][b_idx - 1] if b_idx > 0 else None
     d = detect_changes(frames[a_idx]["img"], al["norm"], al["valid"], thr, prev)
     d["reg"] = al["reg"]; d["norm"] = al["norm"]; d["valid"] = al["valid"]
@@ -786,7 +791,7 @@ def analyze_pair(bundle: dict, aid: str, a_idx: int, b_idx: int, thr: float, det
 
 
 # ----------------------------------------------------------------------------------
-# Evaluation suite (measured against synthetic ground truth)
+# Evaluation suite
 # ----------------------------------------------------------------------------------
 def _tol_dilate(m: np.ndarray, tol: int) -> np.ndarray:
     if tol <= 0:
@@ -840,7 +845,7 @@ def compute_eval(bundle: dict, dets: dict, thr: float, tol: int) -> dict:
     for a in bundle["assets"]:
         aid = a["id"]
         frames = bundle["frames"][aid]
-        asset_tp = asset_frames = asset_fp_clean = clean_frames = 0
+        asset_tp = asset_frames = asset_fp_clean = 0
         for idx in range(N_FRAMES):
             d = dets[aid][idx]
             gt_any = np.zeros((H, W), bool)
@@ -853,26 +858,28 @@ def compute_eval(bundle: dict, dets: dict, thr: float, tol: int) -> dict:
                 fn = int(np.logical_and(gt > 0, pd == 0).sum())
                 micro[c]["tp"] += tp; micro[c]["fp"] += fp; micro[c]["fn"] += fn
                 g_present, p_present = gt.sum() >= 30, pr.sum() >= 30
-                if g_present and p_present: per_class_img[c]["tp"] += 1; asset_tp += 1
-                elif g_present and not p_present: per_class_img[c]["fn"] += 1
+                if g_present and p_present:
+                    per_class_img[c]["tp"] += 1; asset_tp += 1
+                elif g_present and not p_present:
+                    per_class_img[c]["fn"] += 1
                 elif not g_present and p_present:
                     per_class_img[c]["fp"] += 1
-                    if idx < 2: asset_fp_clean += 1
-                else: per_class_img[c]["tn"] += 1
+                    if idx < 2:
+                        asset_fp_clean += 1
+                else:
+                    per_class_img[c]["tn"] += 1
                 gt_any |= gt > 0; pr_any |= pr > 0
-            g_any = np.logical_and(gt_any, True).sum() >= 30
+            g_any = gt_any.sum() >= 30
             p_any = pr_any.sum() >= 30
             if g_any and p_any: overall["tp"] += 1
             elif g_any: overall["fn"] += 1
             elif p_any: overall["fp"] += 1
             else: overall["tn"] += 1
             asset_frames += 1
-            if idx < 2: clean_frames += 1
             if idx >= 1 and d["reg"].get("rmse") is not None:
                 rmses.append(d["reg"]["rmse"]); ccs.append(d["reg"]["cc"])
             mss.append(d["ms"])
-        per_asset_rows.append(dict(Asset=aid, Frames=asset_frames,
-                                   Detections=asset_tp,
+        per_asset_rows.append(dict(Asset=aid, Frames=asset_frames, Detections=asset_tp,
                                    **{"FP on pristine": asset_fp_clean}))
     cls_metrics = {}
     for c, m in micro.items():
@@ -913,7 +920,7 @@ def make_overlay(img: np.ndarray, det: dict, layers: dict, opacity: float) -> np
         if m.any():
             col = np.array(COL[cls], np.float32)
             out[m] = out[m] * (1 - opacity) + col * opacity
-    out = np.clip(out, 0, 255).astype(np.uint8)
+    out = u8(out)
     for cls, on in layers.items():
         if not on:
             continue
@@ -941,7 +948,7 @@ def make_heatmap(diff: np.ndarray, valid: np.ndarray, thr: float) -> np.ndarray:
         ys = np.array([s[1][c] for s in stops])
         out[..., c] = np.interp(x, xs, ys)
     out[valid == 0] = (8, 10, 18)
-    return np.clip(out, 0, 255).astype(np.uint8)
+    return u8(out)
 
 
 def make_wipe(before: np.ndarray, after: np.ndarray, pos_pct: float) -> np.ndarray:
@@ -960,7 +967,7 @@ def make_wipe(before: np.ndarray, after: np.ndarray, pos_pct: float) -> np.ndarr
 
 def make_blend(before: np.ndarray, after: np.ndarray, alpha: float) -> np.ndarray:
     a = alpha / 100.0
-    return np.clip(before.astype(np.float32) * (1 - a) + after.astype(np.float32) * a, 0, 255).astype(np.uint8)
+    return u8(before.astype(np.float32) * (1 - a) + after.astype(np.float32) * a)
 
 
 def evidence_crops(det: dict, norm: np.ndarray) -> list[tuple[str, np.ndarray]]:
@@ -990,19 +997,19 @@ def evidence_crops(det: dict, norm: np.ndarray) -> list[tuple[str, np.ndarray]]:
 # ----------------------------------------------------------------------------------
 def _fig_layout(fig, height):
     fig.update_layout(height=height, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                      font=dict(color="#d4d4d4", family="Space Grotesk, Segoe UI"),
+                      font=dict(color="#c7d2e0", family="Space Grotesk, Segoe UI"),
                       margin=dict(l=10, r=10, t=30, b=10),
                       legend=dict(orientation="h", y=1.12, x=0, bgcolor="rgba(0,0,0,0)"),
-                      hoverlabel=dict(bgcolor="#111111", font_color="#ededed"))
-    fig.update_xaxes(gridcolor="rgba(255,255,255,.10)", zerolinecolor="rgba(255,255,255,.20)")
-    fig.update_yaxes(gridcolor="rgba(255,255,255,.10)", zerolinecolor="rgba(255,255,255,.20)")
+                      hoverlabel=dict(bgcolor="#131c30", font_color="#dbe6f5"))
+    fig.update_xaxes(gridcolor="rgba(148,163,184,.14)", zerolinecolor="rgba(148,163,184,.2)")
+    fig.update_yaxes(gridcolor="rgba(148,163,184,.14)", zerolinecolor="rgba(148,163,184,.2)")
     return fig
 
 
 def timeline_fig(days, cond, sevs, cur_day, captured_upto):
     fig = go.Figure()
     for y0, y1, c in ((0, 50, "rgba(255,77,109,.09)"), (50, 74, "rgba(255,159,28,.08)"),
-                      (74, 88, "rgba(163,230,53,.08)"), (88, 100, "rgba(52,211,153,.08)")):
+                      (74, 88, "rgba(163,230,53,.06)"), (88, 100, "rgba(52,211,153,.07)")):
         fig.add_hrect(y0=y0, y1=y1, fillcolor=c, line_width=0)
     xs, ys, cols, txt = [], [], [], []
     for i, d in enumerate(days):
@@ -1010,10 +1017,10 @@ def timeline_fig(days, cond, sevs, cur_day, captured_upto):
             xs.append(d); ys.append(cond[i]); cols.append(SEV_HEX[sevs[i]])
             txt.append(f"Day {d} · {sevs[i]} · {cond[i]:.1f}")
     fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines+markers", name="Condition index",
-                             line=dict(color="#22d3ee", width=3),
-                             marker=dict(size=9, color=cols, line=dict(color="#000000", width=1.5)),
+                             line=dict(color="#fbbf24", width=3),
+                             marker=dict(size=9, color=cols, line=dict(color="#0a0f1a", width=1.5)),
                              text=txt, hoverinfo="text",
-                             fill="tozeroy", fillcolor="rgba(34,211,238,.08)"))
+                             fill="tozeroy", fillcolor="rgba(251,191,36,.08)"))
     fig.add_vline(x=cur_day, line_dash="dot", line_color="#22d3ee",
                   annotation_text=f"SIM DAY {int(cur_day)}", annotation_font_color="#22d3ee",
                   annotation_position="top")
@@ -1041,18 +1048,18 @@ def gauge_fig(value, delta):
         mode="gauge+number+delta", value=value,
         delta=dict(reference=value - delta if delta is not None else value,
                    increasing=dict(color="#34d399"), decreasing=dict(color="#ff4d6d")),
-        number=dict(font=dict(size=42, color="#ffffff")),
-        gauge=dict(axis=dict(range=[0, 100], tickcolor="#9a9a9a",
-                             tickfont=dict(color="#9a9a9a")),
-                   bar=dict(color="#22d3ee", thickness=0.28),
+        number=dict(font=dict(size=42, color="#f3f7fd")),
+        gauge=dict(axis=dict(range=[0, 100], tickcolor="#8fa2bd",
+                             tickfont=dict(color="#8fa2bd")),
+                   bar=dict(color="#ff9f1c", thickness=0.28),
                    bgcolor="rgba(0,0,0,0)", borderwidth=0,
                    steps=[dict(range=[0, 50], color="rgba(255,77,109,.20)"),
                           dict(range=[50, 74], color="rgba(255,159,28,.18)"),
-                          dict(range=[74, 88], color="rgba(163,230,53,.18)"),
-                          dict(range=[88, 100], color="rgba(52,211,153,.18)")],
+                          dict(range=[74, 88], color="rgba(163,230,53,.14)"),
+                          dict(range=[88, 100], color="rgba(52,211,153,.16)")],
                    threshold=dict(line=dict(color="#22d3ee", width=3), value=value))))
     fig.update_layout(height=215, paper_bgcolor="rgba(0,0,0,0)",
-                      font=dict(color="#d4d4d4", family="Space Grotesk"),
+                      font=dict(color="#c7d2e0", family="Space Grotesk"),
                       margin=dict(l=24, r=24, t=26, b=6))
     return fig
 
@@ -1067,7 +1074,7 @@ def eval_bars_fig(cls_metrics):
                              y=[cls_metrics[c_][k] for c_ in cls_metrics],
                              name=nm, marker_color=c,
                              text=[f"{cls_metrics[c_][k]:.2f}" for c_ in cls_metrics],
-                             textposition="outside", textfont=dict(color="#d4d4d4", size=11)))
+                             textposition="outside", textfont=dict(color="#c7d2e0", size=11)))
     fig.update_yaxes(range=[0, 1.08], title="Score")
     fig.update_layout(barmode="group", bargap=0.28)
     return _fig_layout(fig, 320)
@@ -1248,22 +1255,22 @@ def build_report(bundle, dets, aid, day, cycle, thr, include_eval, tol) -> str:
                photometric_norm=bundle["norm"], cycle=cycle, sim_day=int(day))
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Inspection Report — {a['id']}</title>
 <style>
-body{{font-family:'Segoe UI',Arial,sans-serif;background:#000000;color:#ededed;margin:0;padding:34px;}}
+body{{font-family:'Segoe UI',Arial,sans-serif;background:#0b1120;color:#dbe6f5;margin:0;padding:34px;}}
 .wrap{{max-width:980px;margin:auto;}}
-h1{{color:#22d3ee;font-size:1.5rem;margin-bottom:2px;}} h2{{color:#22d3ee;font-size:1.05rem;margin-top:26px;}}
-.meta{{color:#9a9a9a;font-size:.82rem;line-height:1.6;}}
+h1{{color:#ff9f1c;font-size:1.5rem;margin-bottom:2px;}} h2{{color:#22d3ee;font-size:1.05rem;margin-top:26px;}}
+.meta{{color:#8fa2bd;font-size:.82rem;line-height:1.6;}}
 table{{border-collapse:collapse;width:100%;font-size:.82rem;margin-top:8px;}}
-th,td{{border:1px solid #2a2a2a;padding:6px 9px;text-align:left;}} th{{background:#111111;color:#22d3ee;}}
+th,td{{border:1px solid #2a3a58;padding:6px 9px;text-align:left;}} th{{background:#131c30;color:#a5f3fc;}}
 .grid{{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:10px;}}
-.grid figure{{margin:0;}} .grid img{{width:100%;border-radius:10px;border:1px solid #2a2a2a;}}
-figcaption{{font-size:.74rem;color:#9a9a9a;margin-top:4px;}}
+.grid figure{{margin:0;}} .grid img{{width:100%;border-radius:10px;border:1px solid #2a3a58;}}
+figcaption{{font-size:.74rem;color:#8fa2bd;margin-top:4px;}}
 .badge{{display:inline-block;padding:4px 14px;border-radius:999px;font-weight:700;
   color:{SEV_HEX[d['severity']]};border:1px solid {SEV_HEX[d['severity']]}66;background:{SEV_HEX[d['severity']]}18;}}
-.bar{{height:14px;border-radius:8px;background:#1a1a1a;overflow:hidden;margin:8px 0;}}
-.bar>div{{height:100%;width:{d['condition']:.0f}%;background:linear-gradient(90deg,#22d3ee,#6366f1);}}
+.bar{{height:14px;border-radius:8px;background:#131c30;overflow:hidden;margin:8px 0;}}
+.bar>div{{height:100%;width:{d['condition']:.0f}%;background:linear-gradient(90deg,#ff9f1c,#fbbf24);}}
 .note{{border:1px solid #38bdf855;background:#38bdf812;padding:12px 16px;border-radius:10px;font-size:.8rem;color:#bae6fd;}}
 ul li{{margin:7px 0;font-size:.86rem;line-height:1.5;}}
-code{{font-family:Consolas,monospace;font-size:.74rem;color:#22d3ee;}}
+code{{font-family:Consolas,monospace;font-size:.74rem;color:#a5f3fc;}}
 </style></head><body><div class="wrap">
 <h1>ASSETSENTRY VISION — Inspection Report</h1>
 <p class="meta">Generated {datetime.now().strftime('%d %b %Y %H:%M')} · Simulation cycle {cycle}, day {int(day)} ({sim_date(day)})<br>
@@ -1319,7 +1326,7 @@ def config_json(bundle, thr, day, cycle) -> bytes:
     cfg = dict(platform="AssetSentry Vision (single-file Streamlit)",
                generated=datetime.now().isoformat(timespec="seconds"),
                python=platform.python_version(), os=platform.system(),
-               seed=bundle["seed"], change_threshold=thr,
+               seed=bundle["seed"], change_threshold=THR,
                registration_enabled=bundle["reg"], photometric_norm_enabled=bundle["norm"],
                image_size=[W, H], inspections_per_asset=N_FRAMES, step_days=STEP_DAYS,
                sim_day=int(day), cycle=cycle,
@@ -1340,7 +1347,8 @@ DEFAULTS = dict(seed=1407, playing=True, speed=1.0, sens=12, opac=0.45,
                 wb_a=0, wb_b=None, wb_view="Wipe comparator", wipe=50, blend=50,
                 fleet_search="", fleet_sev=[], fleet_site="All sites",
                 fleet_sort="Risk (high → low)", tol=2, memo={}, memo_eval={},
-                prev_focus="P-104", custom_counter=0, report_incl_eval=True)
+                prev_focus="P-104", custom_counter=0, report_incl_eval=True,
+                sel_gen=0, pending_view=None)
 for k, v in DEFAULTS.items():
     if k not in st.session_state:
         st.session_state[k] = v.copy() if isinstance(v, (set, dict, list)) else v
@@ -1436,6 +1444,8 @@ if st.session_state.prev_focus != st.session_state.focus:
     st.session_state.prev_focus = st.session_state.focus
     st.session_state.wb_a = 0
     st.session_state.wb_b = None
+    st.session_state.pop("wb_a_sel", None)
+    st.session_state.pop("wb_b_sel", None)
 
 LAYERS = dict(crack=st.session_state.lay_crack, corrosion=st.session_state.lay_corr,
               surface=st.session_state.lay_surf)
@@ -1504,7 +1514,7 @@ def render_live():
                          caption=f"Registered current frame + detection evidence (inspection #{idx})",
                          use_container_width=True)
             elif ss.live_view == "Wipe comparator":
-                pos = st.slider("Wipe position", 2, 98, 50, key="live_wipe")
+                pos = st.slider("◀ Wipe ▶  (drag to reveal change)", 2, 98, key="live_wipe")
                 st.image(make_wipe(bundle["frames"][aid][0]["img"], al["norm"], pos),
                          caption="Left: current inspection · Right: baseline", use_container_width=True)
             else:
@@ -1611,9 +1621,13 @@ def render_workbench():
                                 unsafe_allow_html=True)
                     ca, cb = st.columns(2)
                     if ca.button("A", key=f"hist_a_{i}", use_container_width=True):
-                        ss.wb_a = i; st.rerun()
+                        ss.wb_a = i
+                        ss.wb_a_sel = i
+                        st.rerun()
                     if cb.button("B", key=f"hist_b_{i}", use_container_width=True):
-                        ss.wb_b = i; st.rerun()
+                        ss.wb_b = i
+                        ss.wb_b_sel = i
+                        st.rerun()
 
     latest, _ = latest_idx(bundle, aid, ss.sim_day)
     b_default = ss.wb_b if ss.wb_b is not None else latest
@@ -1670,7 +1684,7 @@ def render_workbench():
                 f'<div class="kpi-html" style="font-size:.80rem;line-height:1.9;">'
                 f'method <b>{r["method"]}</b><br>'
                 f'estimated Δx <b>{r["dx"]:+.2f}px</b> · Δy <b>{r["dy"]:+.2f}px</b> · θ <b>{r["deg"]:+.2f}°</b><br>'
-                f'injected camera motion <span style="color:#9a9a9a">(ground truth)</span>: '
+                f'injected camera motion <span style="color:#8fa2bd">(ground truth)</span>: '
                 f'Δx {jit["tx"]:+.1f}px · Δy {jit["ty"]:+.1f}px · θ {jit["deg"]:+.1f}°<br>'
                 f'ECC correlation <b>{r["cc"]:.4f}</b> · corner RMSE <b>{r["rmse"]:.2f}px</b><br>'
                 f'lighting jitter: brightness ×{jit["bright"]:.2f} · γ {jit["gamma"]:.2f} '
@@ -1713,7 +1727,7 @@ def render_workbench():
             "on the controlled synthetic suite. It does **not** infer crack depth, structural capacity, wall "
             "thickness loss, or remaining life. Those require physical inspection, NDT and qualified engineering "
             "judgement. Treat every flag as a *review trigger*, never a verdict.")
-    with st.expander("🖼 Bring your own images (processed locally, never uploaded anywhere"):
+    with st.expander("🖼 Bring your own images (processed locally, never uploaded anywhere)"):
         u1, u2 = st.columns(2)
         f1 = u1.file_uploader("Before image", type=["png", "jpg", "jpeg", "bmp", "webp"], key="up_a")
         f2 = u2.file_uploader("After image", type=["png", "jpg", "jpeg", "bmp", "webp"], key="up_b")
@@ -1748,6 +1762,13 @@ def render_workbench():
 
 def render_fleet():
     ss = st.session_state
+    if ss.pending_view:
+        v = ss.pending_view
+        ss.fleet_search, ss.fleet_sev, ss.fleet_site, ss.fleet_sort = \
+            v["search"], list(v["sev"]), v["site"], v["sort"]
+        ss.pending_view = None
+        st.toast("Saved view applied.", icon="📂")
+
     rows = fleet_state(bundle, dets, ss.sim_day)
     st.markdown('<div class="eyebrow">Fleet condition & inspection priorities</div>', unsafe_allow_html=True)
 
@@ -1780,9 +1801,7 @@ def render_fleet():
                 st.toast("Name the view first.", icon="✏️")
         if b2.button("Apply", use_container_width=True, key="btn_apply_view"):
             if pick != "—" and pick in ss.saved_views:
-                v = ss.saved_views[pick]
-                ss.fleet_search, ss.fleet_sev, ss.fleet_site, ss.fleet_sort = \
-                    v["search"], v["sev"], v["site"], v["sort"]
+                ss.pending_view = ss.saved_views[pick]
                 st.rerun(scope="app")
 
     q = ss.fleet_search.lower().strip()
@@ -1810,6 +1829,7 @@ def render_fleet():
     sel_key = "bulk_sel"
     if sel_key not in ss:
         ss[sel_key] = set()
+    gen = ss.sel_gen
     hdr = st.columns([0.4, 0.5, 2.0, 1.0, 0.9, 0.9, 2.4, 1.6])
     for col, t in zip(hdr, ["", "Rank", "Asset", "Severity", "Condition", "Risk", "Recommended action", "Review"]):
         col.markdown(f'<div class="event-meta">{t.upper()}</div>', unsafe_allow_html=True)
@@ -1823,7 +1843,7 @@ def render_fleet():
                   else "Monitor trend" if d["severity"] == "Watch" else "Routine cadence")
         cols = st.columns([0.4, 0.5, 2.0, 1.0, 0.9, 0.9, 2.4, 1.6])
         with cols[0]:
-            if st.checkbox("select", key=f"sel_{aid}", label_visibility="collapsed",
+            if st.checkbox("select", key=f"sel_{aid}_{gen}", label_visibility="collapsed",
                            value=aid in ss[sel_key]):
                 ss[sel_key].add(aid)
             else:
@@ -1858,6 +1878,7 @@ def render_fleet():
                 ss.acks.add((ss.cycle, r["asset"]["id"], r["idx"]))
                 n += 1
         ss[sel_key] = set()
+        ss.sel_gen += 1
         st.toast(f"{n} finding(s) acknowledged.", icon="✅")
     if ss.undo and ss.undo["type"] == "ack":
         if bcol2.button("↩ Undo last ack", use_container_width=True, key="btn_undo_ack"):
@@ -2074,7 +2095,6 @@ SECTIONS = {
 
 def render_app():
     ss = st.session_state
-    # ---- simulation tick (timer-driven reruns only) ----
     interval = BASE_TICK_S / float(ss.speed)
     now = time.monotonic()
     if ss.playing and ss.last_tick > 0 and (now - ss.last_tick) >= interval * 0.75:
@@ -2100,7 +2120,6 @@ def render_app():
     elif ss.last_tick == 0:
         ss.last_tick = now
 
-    # ---- header ----
     rows = fleet_state(bundle, dets, ss.sim_day)
     open_findings = sum(1 for r in rows
                         if any(r["det"]["stats"][c]["area"] >= 30 for c in ("crack", "corrosion", "surface"))
@@ -2114,7 +2133,7 @@ def render_app():
         st.markdown(
             '<div style="display:flex;align-items:center;gap:14px;">'
             '<svg width="46" height="46" viewBox="0 0 46 46"><polygon points="23,3 41,13 41,33 23,43 5,33 5,13" '
-            'fill="none" stroke="#22d3ee" stroke-width="2.5"/><line x1="10" y1="23" x2="36" y2="23" '
+            'fill="none" stroke="#ff9f1c" stroke-width="2.5"/><line x1="10" y1="23" x2="36" y2="23" '
             'stroke="#22d3ee" stroke-width="2.5"/><circle cx="23" cy="23" r="4.5" fill="#ff2d78"/></svg>'
             '<div><div class="brandname">ASSET<em>SENTRY</em> VISION</div>'
             '<div class="tagline">Enterprise Asset Condition Intelligence — compare inspections, flag visible '
@@ -2125,7 +2144,7 @@ def render_app():
                 '<span class="chip pausechip"><span class="dot" style="background:#fbbf24;"></span>PAUSED</span>')
         st.markdown(
             f'<div style="text-align:right;">{live} '
-            f'<span class="chip" style="color:#22d3ee;border-color:#22d3ee55;background:#22d3ee14;">'
+            f'<span class="chip" style="color:#a5f3fc;border-color:#22d3ee55;background:#22d3ee14;">'
             f'DAY {int(ss.sim_day):03d} · CYCLE {ss.cycle}</span><br>'
             f'<span class="event-meta">{sim_date(ss.sim_day)} · seed {ss.seed} · '
             f'{ss.speed:g}× speed</span></div>', unsafe_allow_html=True)
